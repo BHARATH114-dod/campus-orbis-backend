@@ -792,13 +792,18 @@ async function main() {
     }
     req.user = user;
     req.token = token;
+    req.session = session;
     // Staff Messaging (item 3/4) "Online/Offline" status — a lightweight,
     // best-effort presence signal rather than a dedicated heartbeat
     // endpoint: every authenticated request already proves the user is
     // active, so this piggybacks on that instead of adding new traffic.
     // Never awaited — presence accuracy is not worth delaying any request
     // for, and a failed write here is harmless (just a stale "last seen").
-    Users.updateOne({ username: user.username }, { $set: { last_active_at: Date.now() } }).catch(() => {});
+    // Skip when Super Admin is monitoring/impersonating so we don't fake
+    // the target user's online presence.
+    if (!session.impersonated_by) {
+      Users.updateOne({ username: user.username }, { $set: { last_active_at: Date.now() } }).catch(() => {});
+    }
     next();
   });
   function requireRole(...roles) {
@@ -1454,7 +1459,168 @@ async function main() {
   }));
 
   app.get('/api/me', requireAuth, ah(async (req, res) => {
-    res.json({ user: publicUser(req.user) });
+    const me = publicUser(req.user);
+    if (req.session?.impersonated_by) {
+      me.impersonating = true;
+      me.impersonated_by = req.session.impersonated_by;
+    }
+    res.json({ user: me });
+  }));
+
+  // ---------------------------------------------------------------------------
+  // Live user activity heartbeat & Super Admin live monitoring / View-As
+  // ---------------------------------------------------------------------------
+  app.post('/api/activity/heartbeat', requireAuth, ah(async (req, res) => {
+    if (req.session?.impersonated_by) {
+      return res.json({ ok: true });
+    }
+    const body = req.body || {};
+    const pathStr = typeof body.path === 'string' ? body.path.trim().slice(0, 120) : null;
+    const actionStr = typeof body.action === 'string' ? body.action.trim().slice(0, 120) : null;
+    const updates = { last_active_at: Date.now() };
+    if (pathStr) updates.current_page = pathStr;
+    if (actionStr) updates.current_action = actionStr;
+    await Users.updateOne({ username: req.user.username }, { $set: updates });
+    res.json({ ok: true });
+  }));
+
+  app.get('/api/super/live-users', requireAuth, requireRole('super_admin'), ah(async (req, res) => {
+    const now = Date.now();
+    const ONLINE_WINDOW_MS = 2 * 60 * 1000; // active within last 2 minutes
+
+    const [allUsers, allColleges, allSessions, allSections] = await Promise.all([
+      Users.find(
+        { role: { $ne: 'super_admin' } },
+        { projection: { password_hash: 0, trusted_phones: 0, _id: 0 } }
+      ).toArray(),
+      Colleges.find({}, { projection: { id: 1, name: 1, status: 1, _id: 0 } }).toArray(),
+      Sessions.find({}).toArray(),
+      Sections.find({}, { projection: { id: 1, name: 1, department: 1, year: 1, _id: 0 } }).toArray(),
+    ]);
+
+    const collegeMap = new Map(allColleges.map((c) => [c.id, c]));
+    const sectionMap = new Map(allSections.map((s) => [s.id, s]));
+    const activeSessionUsers = new Set(
+      allSessions
+        .filter((s) => !s.impersonated_by && (!s.created_at || now - s.created_at < SESSION_MAX_AGE_MS))
+        .map((s) => s.username)
+    );
+
+    const enriched = allUsers.map((u) => {
+      const isLoggedIn = activeSessionUsers.has(u.username);
+      const lastActive = u.last_active_at || null;
+      const isOnline = isLoggedIn && !!lastActive && (now - lastActive < ONLINE_WINDOW_MS);
+      const status = isOnline ? 'online' : (isLoggedIn ? 'idle' : 'offline');
+      const college = u.college_id ? collegeMap.get(u.college_id) : null;
+      const section = u.section_id ? sectionMap.get(u.section_id) : null;
+
+      return {
+        id: u.id,
+        name: u.name,
+        username: u.username,
+        role: u.role,
+        college_id: u.college_id || null,
+        college_name: college ? college.name : '—',
+        department: u.department || section?.department || null,
+        section_id: u.section_id || null,
+        section_name: section ? section.name : null,
+        roll_number: u.roll_number || null,
+        status,
+        is_logged_in: isLoggedIn,
+        last_active_at: lastActive,
+        current_page: isLoggedIn ? (u.current_page || '/') : null,
+        current_action: isOnline
+          ? (u.current_action || 'Active')
+          : (isLoggedIn ? (u.current_action || 'Idle (logged in)') : 'Offline'),
+      };
+    });
+
+    // Sort: online first, then idle (logged in), then offline, then by last_active_at desc
+    const rank = { online: 0, idle: 1, offline: 2 };
+    enriched.sort((a, b) => {
+      if (rank[a.status] !== rank[b.status]) return rank[a.status] - rank[b.status];
+      return (b.last_active_at || 0) - (a.last_active_at || 0);
+    });
+
+    const summary = {
+      total: enriched.length,
+      online: enriched.filter((u) => u.status === 'online').length,
+      idle: enriched.filter((u) => u.status === 'idle').length,
+      offline: enriched.filter((u) => u.status === 'offline').length,
+    };
+
+    res.json({ users: enriched, colleges: allColleges, summary });
+  }));
+
+  app.post('/api/super/impersonate/:username', requireAuth, requireRole('super_admin'), ah(async (req, res) => {
+    const targetUsername = String(req.params.username || '').trim();
+    if (!targetUsername) return res.status(400).json({ error: 'Target username is required.' });
+    const target = await Users.findOne({ username: targetUsername });
+    if (!target) return res.status(404).json({ error: 'User account not found.' });
+    if (target.role === 'super_admin') {
+      return res.status(403).json({ error: 'Cannot monitor another Super Admin account.' });
+    }
+
+    const impersonatorUsername = req.session?.impersonated_by || req.user.username;
+    const token = crypto.randomBytes(24).toString('hex');
+    await Sessions.insertOne({
+      token,
+      username: target.username,
+      impersonated_by: impersonatorUsername,
+      impersonator_token: req.session?.impersonator_token || req.token,
+      created_at: Date.now(),
+    });
+
+    res.cookie(SESSION_COOKIE, token, {
+      httpOnly: true,
+      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      maxAge: SESSION_MAX_AGE_MS,
+    });
+
+    await logSecurityEvent('super_impersonate_start', req, {
+      super_admin: impersonatorUsername,
+      target_username: target.username,
+      target_role: target.role,
+    });
+
+    const userPayload = publicUser(target);
+    userPayload.impersonating = true;
+    userPayload.impersonated_by = impersonatorUsername;
+    res.json({ user: userPayload, token });
+  }));
+
+  app.post('/api/auth/stop-impersonate', requireAuth, ah(async (req, res) => {
+    const impersonatedBy = req.session?.impersonated_by;
+    if (!impersonatedBy) {
+      return res.status(400).json({ error: 'Not currently monitoring another account.' });
+    }
+    const superUser = await Users.findOne({ username: impersonatedBy, role: 'super_admin' });
+    if (!superUser) {
+      return res.status(404).json({ error: 'Super Admin account not found.' });
+    }
+
+    const originalToken = req.session?.impersonator_token;
+    await Sessions.deleteOne({ token: req.token });
+
+    let restoredToken = null;
+    if (originalToken) {
+      const existing = await Sessions.findOne({ token: originalToken });
+      if (existing && existing.username === superUser.username) {
+        restoredToken = originalToken;
+        res.cookie(SESSION_COOKIE, restoredToken, {
+          httpOnly: true,
+          sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+          secure: process.env.NODE_ENV === 'production',
+          maxAge: SESSION_MAX_AGE_MS,
+        });
+      }
+    }
+    if (!restoredToken) {
+      restoredToken = await startSession(res, superUser.username);
+    }
+
+    res.json({ user: publicUser(superUser), token: restoredToken });
   }));
 
   // Global Search (item 16). Role-scoped exactly like every other list
