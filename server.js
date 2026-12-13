@@ -1463,6 +1463,7 @@ async function main() {
     if (req.session?.impersonated_by) {
       me.impersonating = true;
       me.impersonated_by = req.session.impersonated_by;
+      me.impersonator_role = req.session.impersonator_role || 'super_admin';
     }
     res.json({ user: me });
   }));
@@ -1567,6 +1568,7 @@ async function main() {
       token,
       username: target.username,
       impersonated_by: impersonatorUsername,
+      impersonator_role: 'super_admin',
       impersonator_token: req.session?.impersonator_token || req.token,
       created_at: Date.now(),
     });
@@ -1587,6 +1589,50 @@ async function main() {
     const userPayload = publicUser(target);
     userPayload.impersonating = true;
     userPayload.impersonated_by = impersonatorUsername;
+    userPayload.impersonator_role = 'super_admin';
+    res.json({ user: userPayload, token });
+  }));
+
+  app.post('/api/faculty/impersonate/:username', requireAuth, requireRole('faculty'), ah(async (req, res) => {
+    const targetUsername = String(req.params.username || '').trim();
+    if (!targetUsername) return res.status(400).json({ error: 'Student username is required.' });
+    const target = await Users.findOne({ username: targetUsername });
+    if (!target) return res.status(404).json({ error: 'Student account not found.' });
+    if (target.role !== 'student') {
+      return res.status(403).json({ error: 'Faculty can only monitor student accounts.' });
+    }
+    if (target.college_id !== req.user.college_id || !(req.user.section_ids || []).includes(target.section_id)) {
+      return res.status(403).json({ error: 'You can only monitor students in your assigned sections.' });
+    }
+
+    const impersonatorUsername = req.session?.impersonated_by || req.user.username;
+    const token = crypto.randomBytes(24).toString('hex');
+    await Sessions.insertOne({
+      token,
+      username: target.username,
+      impersonated_by: impersonatorUsername,
+      impersonator_role: 'faculty',
+      impersonator_token: req.session?.impersonator_token || req.token,
+      created_at: Date.now(),
+    });
+
+    res.cookie(SESSION_COOKIE, token, {
+      httpOnly: true,
+      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+      secure: process.env.NODE_ENV === 'production',
+      maxAge: SESSION_MAX_AGE_MS,
+    });
+
+    await logSecurityEvent('faculty_impersonate_start', req, {
+      faculty: impersonatorUsername,
+      target_username: target.username,
+      section_id: target.section_id,
+    });
+
+    const userPayload = publicUser(target);
+    userPayload.impersonating = true;
+    userPayload.impersonated_by = impersonatorUsername;
+    userPayload.impersonator_role = 'faculty';
     res.json({ user: userPayload, token });
   }));
 
@@ -1595,9 +1641,9 @@ async function main() {
     if (!impersonatedBy) {
       return res.status(400).json({ error: 'Not currently monitoring another account.' });
     }
-    const superUser = await Users.findOne({ username: impersonatedBy, role: 'super_admin' });
-    if (!superUser) {
-      return res.status(404).json({ error: 'Super Admin account not found.' });
+    const originalUser = await Users.findOne({ username: impersonatedBy });
+    if (!originalUser || !['super_admin', 'faculty'].includes(originalUser.role)) {
+      return res.status(404).json({ error: 'Original account not found.' });
     }
 
     const originalToken = req.session?.impersonator_token;
@@ -1606,7 +1652,7 @@ async function main() {
     let restoredToken = null;
     if (originalToken) {
       const existing = await Sessions.findOne({ token: originalToken });
-      if (existing && existing.username === superUser.username) {
+      if (existing && existing.username === originalUser.username) {
         restoredToken = originalToken;
         res.cookie(SESSION_COOKIE, restoredToken, {
           httpOnly: true,
@@ -1617,10 +1663,10 @@ async function main() {
       }
     }
     if (!restoredToken) {
-      restoredToken = await startSession(res, superUser.username);
+      restoredToken = await startSession(res, originalUser.username);
     }
 
-    res.json({ user: publicUser(superUser), token: restoredToken });
+    res.json({ user: publicUser(originalUser), token: restoredToken });
   }));
 
   // Global Search (item 16). Role-scoped exactly like every other list
