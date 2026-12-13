@@ -775,6 +775,31 @@ async function main() {
   // ---------------------------------------------------------------------------
   // Auth / scope helpers
   // ---------------------------------------------------------------------------
+  // In-memory presence cache so high concurrency (e.g. 200+ simultaneous users)
+  // doesn't trigger a DB write on every single HTTP request. Flushed to DB at
+  // most once per 2 minutes per user.
+  const presenceCache = new Map(); // username -> { last_active_at, current_page, current_action, lastDbSync }
+  const PRESENCE_DB_SYNC_MS = 2 * 60 * 1000;
+  function recordUserPresence(username, { pathStr, actionStr } = {}) {
+    const now = Date.now();
+    const prev = presenceCache.get(username) || { lastDbSync: 0 };
+    const next = {
+      last_active_at: now,
+      current_page: pathStr || prev.current_page || null,
+      current_action: actionStr || prev.current_action || null,
+      lastDbSync: prev.lastDbSync,
+    };
+    const pageChanged = pathStr && pathStr !== prev.current_page;
+    if (now - prev.lastDbSync >= PRESENCE_DB_SYNC_MS || pageChanged) {
+      next.lastDbSync = now;
+      const updates = { last_active_at: now };
+      if (next.current_page) updates.current_page = next.current_page;
+      if (next.current_action) updates.current_action = next.current_action;
+      Users.updateOne({ username }, { $set: updates }).catch(() => {});
+    }
+    presenceCache.set(username, next);
+  }
+
   const requireAuth = ah(async (req, res, next) => {
     const authHeader = req.headers.authorization;
     const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
@@ -802,7 +827,7 @@ async function main() {
     // Skip when Super Admin is monitoring/impersonating so we don't fake
     // the target user's online presence.
     if (!session.impersonated_by) {
-      Users.updateOne({ username: user.username }, { $set: { last_active_at: Date.now() } }).catch(() => {});
+      recordUserPresence(user.username);
     }
     next();
   });
@@ -1353,15 +1378,25 @@ async function main() {
     res.sendFile(path.join(__dirname, 'public', 'start.html'));
   });
 
+  // Short 30s in-memory cache for public landing/login endpoints so burst
+  // traffic (e.g. 200 students opening login at once) hits 1 DB read, not 200.
+  let publicStatsCache = { data: null, expiresAt: 0 };
+  let publicCollegesCache = { data: null, expiresAt: 0 };
+
   // Public — the landing page footer shows how many colleges are on the platform.
   app.get('/api/public/stats', ah(async (req, res) => {
-    const collegeCount = await Colleges.countDocuments({ status: 'active' });
-    // UPDATED: counts everyone actually using the platform (students,
-    // faculty, HODs, College Admins) — excludes the single super_admin
-    // account, since that's the platform owner, not a "user" in the sense
-    // this stat is meant to convey on the public home page.
-    const userCount = await Users.countDocuments({ role: { $ne: 'super_admin' } });
-    res.json({ colleges: collegeCount, users: userCount });
+    const now = Date.now();
+    if (publicStatsCache.data && now < publicStatsCache.expiresAt) {
+      res.setHeader('Cache-Control', 'public, max-age=30');
+      return res.json(publicStatsCache.data);
+    }
+    const [collegeCount, userCount] = await Promise.all([
+      Colleges.countDocuments({ status: 'active' }),
+      Users.countDocuments({ role: { $ne: 'super_admin' } }),
+    ]);
+    publicStatsCache = { data: { colleges: collegeCount, users: userCount }, expiresAt: now + 30000 };
+    res.setHeader('Cache-Control', 'public, max-age=30');
+    res.json(publicStatsCache.data);
   }));
 
   // UPDATED: Public — powers the mandatory "select your college" screen shown
@@ -1369,11 +1404,21 @@ async function main() {
   // and only active colleges are listed. Logos are served by the existing
   // /api/super/colleges/:id/logo route, which is already public.
   app.get('/api/public/colleges', ah(async (req, res) => {
+    const now = Date.now();
+    if (publicCollegesCache.data && now < publicCollegesCache.expiresAt) {
+      res.setHeader('Cache-Control', 'public, max-age=30');
+      return res.json(publicCollegesCache.data);
+    }
     const colleges = await Colleges.find(
       { status: 'active' },
       { projection: { id: 1, name: 1, logo_file_id: 1 } }
     ).sort({ name: 1 }).toArray();
-    res.json({ colleges: colleges.map(c => ({ id: c.id, name: c.name, has_logo: !!c.logo_file_id })) });
+    publicCollegesCache = {
+      data: { colleges: colleges.map(c => ({ id: c.id, name: c.name, has_logo: !!c.logo_file_id })) },
+      expiresAt: now + 30000,
+    };
+    res.setHeader('Cache-Control', 'public, max-age=30');
+    res.json(publicCollegesCache.data);
   }));
 
   // ---------- Auth (no signup — every account is created top-down) ----------
@@ -1478,10 +1523,7 @@ async function main() {
     const body = req.body || {};
     const pathStr = typeof body.path === 'string' ? body.path.trim().slice(0, 120) : null;
     const actionStr = typeof body.action === 'string' ? body.action.trim().slice(0, 120) : null;
-    const updates = { last_active_at: Date.now() };
-    if (pathStr) updates.current_page = pathStr;
-    if (actionStr) updates.current_action = actionStr;
-    await Users.updateOne({ username: req.user.username }, { $set: updates });
+    recordUserPresence(req.user.username, { pathStr, actionStr });
     res.json({ ok: true });
   }));
 
@@ -1508,12 +1550,15 @@ async function main() {
     );
 
     const enriched = allUsers.map((u) => {
+      const live = presenceCache.get(u.username);
       const isLoggedIn = activeSessionUsers.has(u.username);
-      const lastActive = u.last_active_at || null;
+      const lastActive = Math.max(u.last_active_at || 0, live?.last_active_at || 0) || null;
       const isOnline = isLoggedIn && !!lastActive && (now - lastActive < ONLINE_WINDOW_MS);
       const status = isOnline ? 'online' : (isLoggedIn ? 'idle' : 'offline');
       const college = u.college_id ? collegeMap.get(u.college_id) : null;
       const section = u.section_id ? sectionMap.get(u.section_id) : null;
+      const activePage = live?.current_page || u.current_page || '/';
+      const activeAction = live?.current_action || u.current_action;
 
       return {
         id: u.id,
@@ -1529,10 +1574,10 @@ async function main() {
         status,
         is_logged_in: isLoggedIn,
         last_active_at: lastActive,
-        current_page: isLoggedIn ? (u.current_page || '/') : null,
+        current_page: isLoggedIn ? activePage : null,
         current_action: isOnline
-          ? (u.current_action || 'Active')
-          : (isLoggedIn ? (u.current_action || 'Idle (logged in)') : 'Offline'),
+          ? (activeAction || 'Active')
+          : (isLoggedIn ? (activeAction || 'Idle (logged in)') : 'Offline'),
       };
     });
 
